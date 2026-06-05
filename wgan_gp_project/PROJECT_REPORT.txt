@@ -1,0 +1,843 @@
+================================================================================
+     WASSERSTEIN GAN WITH GRADIENT PENALTY (WGAN-GP)
+     Project Implementation Report
+     Department of Computer Science and Engineering
+     Academic Year 2024-2025
+================================================================================
+
+--------------------------------------------------------------------------------
+TABLE OF CONTENTS
+--------------------------------------------------------------------------------
+
+  1. Project Overview
+  2. Theoretical Background
+     2.1  Standard GANs and Their Problems
+     2.2  Wasserstein Distance
+     2.3  From WGAN to WGAN-GP
+  3. Mathematical Formulation
+     3.1  Critic Loss Function
+     3.2  Generator Loss Function
+     3.3  Gradient Penalty
+  4. Project Structure
+  5. File-by-File Description
+     5.1  config.py
+     5.2  model.py
+     5.3  train.py
+     5.4  generate.py
+  6. Model Architecture
+     6.1  Generator Network
+     6.2  Critic Network
+     6.3  Key Architectural Rules
+  7. Training Strategy
+     7.1  Asymmetric Update Schedule
+     7.2  Optimiser Configuration
+     7.3  Data Preprocessing
+  8. Hyperparameter Summary
+  9. Implementation Highlights
+     9.1  Gradient Penalty Function
+     9.2  Dynamic Critic FC Layer
+     9.3  Image Saving and Monitoring
+ 10. How to Run the Project
+ 11. Expected Output
+ 12. Comparison: Standard GAN vs WGAN-GP
+ 13. Optimisations Applied
+ 14. Limitations and Future Work
+ 15. References
+
+================================================================================
+1. PROJECT OVERVIEW
+================================================================================
+
+This project is a clean, complete, and beginner-friendly implementation of the
+Wasserstein GAN with Gradient Penalty (WGAN-GP) in Python using the PyTorch
+deep learning framework. It is based on the seminal paper:
+
+    "Improved Training of Wasserstein GANs"
+    Gulrajani, Ahmed, Arjovsky, Dumoulin, Courville (2017)
+
+The project trains a generative model on the MNIST handwritten digits dataset
+to learn the underlying data distribution and synthesise new, realistic digit
+images from random noise vectors. The implementation strictly follows WGAN-GP
+principles, including the use of a Critic (not a discriminator), the Wasserstein
+loss, the gradient penalty for enforcing the Lipschitz constraint, and the
+recommended asymmetric training schedule (3 critic updates per generator update).
+
+The project is structured to run entirely from the command line with a single
+command:
+
+    python train.py
+
+All outputs (generated images, loss curves, model checkpoints) are saved
+automatically to the outputs/ and checkpoints/ directories.
+
+
+================================================================================
+2. THEORETICAL BACKGROUND
+================================================================================
+
+--------------------------------------------------------------------------------
+2.1  Standard GANs and Their Problems
+--------------------------------------------------------------------------------
+
+Generative Adversarial Networks (GANs), introduced by Ian Goodfellow et al. in
+2014, consist of two neural networks trained in competition:
+
+  - Generator (G): Takes a random noise vector z and produces a fake sample G(z)
+  - Discriminator (D): Outputs a probability that its input is a real sample
+
+The standard GAN training objective minimises the Jensen-Shannon (JS) divergence
+between the real and generated distributions. This formulation suffers from two
+well-documented failure modes:
+
+  MODE COLLAPSE
+  The generator learns to produce only a narrow variety of outputs, ignoring
+  large regions of the target data distribution. Once the generator finds a few
+  outputs that fool the discriminator, it has no incentive to explore further.
+
+  TRAINING INSTABILITY
+  When the real distribution P_r and generated distribution P_g have
+  non-overlapping support (common in early training), the JS divergence becomes
+  constant (equal to log 2), and its gradient with respect to the generator
+  parameters is exactly zero. The generator receives no useful learning signal
+  at the moment it needs it most.
+
+  VANISHING GRADIENTS
+  If the discriminator becomes too good too early, its output saturates at 0 or 1
+  for nearly all inputs. The cross-entropy loss gradient then vanishes, and the
+  generator stops learning entirely.
+
+--------------------------------------------------------------------------------
+2.2  Wasserstein Distance
+--------------------------------------------------------------------------------
+
+The Wasserstein-1 distance (also called the Earth Mover's Distance, EMD) between
+two distributions P_r and P_g is defined as:
+
+    W(P_r, P_g) = inf  E[ ||x - y|| ]
+                 gamma
+
+where the infimum is over all joint distributions gamma whose marginals are P_r
+and P_g respectively.
+
+Intuitively, the Wasserstein distance measures the minimum amount of "work"
+(mass times distance) required to transform one distribution into the other.
+
+Key advantage over JS divergence:
+  The Wasserstein distance is continuous and differentiable almost everywhere,
+  EVEN when P_r and P_g have disjoint support. This means the critic always
+  provides a meaningful gradient signal to the generator, regardless of how far
+  apart the two distributions are at any stage of training.
+
+By the Kantorovich-Rubinstein duality, the Wasserstein distance can be computed
+as:
+
+    W(P_r, P_g) = sup  [ E_{x~P_r}[f(x)] - E_{x~P_g}[f(x)] ]
+                 ||f||_L <= 1
+
+where the supremum is over all 1-Lipschitz functions f. This is the theoretical
+basis for the Critic network in WGAN-GP.
+
+--------------------------------------------------------------------------------
+2.3  From WGAN to WGAN-GP
+--------------------------------------------------------------------------------
+
+Vanilla WGAN (Arjovsky et al., 2017) enforced the 1-Lipschitz constraint on the
+critic by WEIGHT CLIPPING — truncating all critic weights to a fixed range [-c, c]
+after each update.
+
+Problems with weight clipping:
+  - Forces the critic to learn overly simple functions
+  - Can cause vanishing or exploding gradients in deeper architectures
+  - The capacity of the critic is effectively reduced
+  - Sensitive to the choice of clipping constant c
+
+WGAN-GP (Gulrajani et al., 2017) replaces weight clipping with a GRADIENT
+PENALTY that directly penalises the critic whenever the L2 norm of its gradient
+with respect to its input deviates from 1. This soft constraint is:
+  - Differentiable (can be backpropagated)
+  - Architecture-agnostic (works with any network structure)
+  - Theoretically motivated (the optimal 1-Lipschitz function has gradient norm
+    exactly 1 on lines between real and generated samples)
+
+
+================================================================================
+3. MATHEMATICAL FORMULATION
+================================================================================
+
+--------------------------------------------------------------------------------
+3.1  Critic Loss Function
+--------------------------------------------------------------------------------
+
+The full critic loss, which is MINIMISED during training, is:
+
+    L_C = E_{x~P_g}[C(x)] - E_{x~P_r}[C(x)] + lambda * GP
+
+Where:
+  - E_{x~P_g}[C(x)]  = expected critic score on GENERATED (fake) samples
+  - E_{x~P_r}[C(x)]  = expected critic score on REAL samples
+  - lambda            = gradient penalty coefficient (set to 10)
+  - GP                = gradient penalty term (defined in Section 3.3)
+
+Minimising this loss is equivalent to maximising the Wasserstein distance
+estimator (E[C(real)] - E[C(fake)]) while keeping the critic Lipschitz.
+
+--------------------------------------------------------------------------------
+3.2  Generator Loss Function
+--------------------------------------------------------------------------------
+
+The generator loss, which is MINIMISED during training, is:
+
+    L_G = -E_{z~P_z}[C(G(z))]
+
+The generator is trained to produce fake samples that the critic assigns HIGH
+scores to. There is no gradient penalty in the generator loss.
+
+--------------------------------------------------------------------------------
+3.3  Gradient Penalty
+--------------------------------------------------------------------------------
+
+The gradient penalty is computed on interpolated samples x_hat, constructed as:
+
+    x_hat = epsilon * x_real + (1 - epsilon) * x_fake
+
+where epsilon is sampled uniformly from [0, 1] for each sample in the batch.
+
+The penalty is:
+
+    GP = E_{x_hat~P_x_hat} [ ( ||grad_{x_hat} C(x_hat)||_2 - 1 )^2 ]
+
+Implementation steps:
+  1. Construct x_hat by interpolating between a real and a fake sample
+  2. Enable gradient tracking on x_hat (requires_grad=True)
+  3. Compute C(x_hat) and backpropagate to get the gradient w.r.t. x_hat
+  4. Compute the L2 norm of that gradient
+  5. Penalise the squared deviation of the norm from 1
+
+The theoretical justification: the optimal 1-Lipschitz function (the one that
+achieves the supremum in Kantorovich-Rubinstein duality) has gradient norm
+exactly 1 on the straight lines connecting real and generated samples. Enforcing
+the constraint at interpolated points is therefore both necessary and sufficient.
+
+
+================================================================================
+4. PROJECT STRUCTURE
+================================================================================
+
+    wgan_gp_project/
+    |
+    |-- config.py          All hyperparameters and settings in one place
+    |-- model.py           Generator and Critic class definitions
+    |-- train.py           Complete training loop
+    |-- generate.py        Generate new images from a saved checkpoint
+    |-- requirements.txt   Python package dependencies
+    |-- PROJECT_REPORT.txt This report
+    |
+    |-- data/              Dataset downloaded here automatically (by PyTorch)
+    |-- outputs/           Generated image grids saved here during training
+    |-- checkpoints/       Model weight files (.pt) saved here
+
+
+================================================================================
+5. FILE-BY-FILE DESCRIPTION
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1  config.py
+--------------------------------------------------------------------------------
+
+Central configuration file. All training parameters are defined here so the
+project can be adjusted without modifying any logic files.
+
+Key settings:
+
+  DATASET      = "MNIST"   Dataset to use. Change to "CIFAR10" for colour images.
+  IMAGE_SIZE   = 32        All images resized to this. 32 is ideal for MNIST.
+  CHANNELS     = 1         1 for MNIST (grayscale), 3 for CIFAR-10 (RGB).
+  NUM_EPOCHS   = 10        Number of full training passes through the dataset.
+  BATCH_SIZE   = 64        Samples per mini-batch.
+  LATENT_DIM   = 128       Dimension of noise vector z fed to the generator.
+  LEARNING_RATE= 1e-4      Adam learning rate for both networks.
+  BETA1        = 0.0       Adam first-moment decay. Set to 0 (no momentum) as
+                           recommended by WGAN-GP paper to stabilise training.
+  BETA2        = 0.9       Adam second-moment decay.
+  LAMBDA_GP    = 10        Weight of the gradient penalty term.
+  N_CRITIC     = 3         Critic updates per single generator update.
+  SAVE_INTERVAL= 1         Save an image grid every N epochs.
+  CHECKPOINT_INTERVAL = 10 Save model weights every N epochs.
+
+--------------------------------------------------------------------------------
+5.2  model.py
+--------------------------------------------------------------------------------
+
+Defines two PyTorch nn.Module classes:
+
+  Generator  -- Maps latent vector z to a fake image
+  Critic     -- Maps an image to an unbounded scalar "realness" score
+
+Both classes accept img_size as a constructor argument, making them compatible
+with any power-of-2 image size (32, 64, 128, ...).
+
+The Critic's fully connected layer size is computed dynamically as:
+    512 * (img_size // 16) * (img_size // 16)
+This avoids the hardcoded size bug that would crash at IMAGE_SIZE=32.
+
+--------------------------------------------------------------------------------
+5.3  train.py
+--------------------------------------------------------------------------------
+
+The main training script. Responsibilities:
+
+  get_dataloader()
+    Loads MNIST or CIFAR-10, applies centre-crop, resize, and [-1,1]
+    normalisation, and wraps in a PyTorch DataLoader.
+
+  compute_gradient_penalty(critic, real, fake, device)
+    Implements the gradient penalty described in Section 3.3.
+    Uses torch.autograd.grad with create_graph=True so the penalty itself
+    can be differentiated during the critic's backward pass.
+
+  save_sample_images(generator, fixed_noise, epoch, device)
+    Generates 64 images from a fixed noise seed (held constant across all
+    epochs) and saves them as an 8x8 grid PNG. Rescales from [-1,1] to [0,1].
+
+  save_loss_plot(critic_losses, gen_losses)
+    Saves a matplotlib figure showing both loss curves over all epochs.
+
+  train()
+    Main training loop. For each epoch, for each batch:
+      Step 1 (x3): Update Critic using L_C = E[C(fake)] - E[C(real)] + lambda*GP
+      Step 2 (x1): Update Generator using L_G = -E[C(G(z))]
+    Prints per-epoch loss summary, saves images and checkpoints at intervals.
+
+--------------------------------------------------------------------------------
+5.4  generate.py
+--------------------------------------------------------------------------------
+
+Post-training utility. Finds the latest checkpoint automatically (or accepts
+a path via --checkpoint argument), loads the saved generator weights, samples
+new latent vectors, and saves a grid of generated images to:
+
+    outputs/generated_final.png
+
+Usage:
+    python generate.py                  (uses latest checkpoint automatically)
+    python generate.py --num 128        (generate 128 images)
+    python generate.py --checkpoint checkpoints/generator_final.pt
+
+
+================================================================================
+6. MODEL ARCHITECTURE
+================================================================================
+
+--------------------------------------------------------------------------------
+6.1  Generator Network
+--------------------------------------------------------------------------------
+
+Purpose: Map z ~ N(0, I_128) to a fake image of shape (C, 32, 32)
+
+Input:  z of shape (batch_size, 128)
+
+  Layer 1: Linear(128, 256 * 2 * 2) + ReLU
+           Projects the 128-dim noise vector to 1024 values
+           Reshaped to (batch_size, 256, 2, 2)
+
+  Layer 2: ConvTranspose2d(256, 128, kernel=4, stride=2, padding=1)
+           Spatial: 2x2 -> 4x4
+           Followed by BatchNorm2d(128) + ReLU
+
+  Layer 3: ConvTranspose2d(128, 64, kernel=4, stride=2, padding=1)
+           Spatial: 4x4 -> 8x8
+           Followed by BatchNorm2d(64) + ReLU
+
+  Layer 4: ConvTranspose2d(64, 32, kernel=4, stride=2, padding=1)
+           Spatial: 8x8 -> 16x16
+           Followed by BatchNorm2d(32) + ReLU
+
+  Layer 5: ConvTranspose2d(32, C, kernel=4, stride=2, padding=1)
+           Spatial: 16x16 -> 32x32
+           Followed by Tanh (outputs in [-1, 1])
+
+Output: image of shape (batch_size, C, 32, 32)
+
+Total generator layers: 5 (1 linear + 4 transposed conv)
+Activation on final layer: Tanh (matches [-1,1] normalisation of real images)
+
+--------------------------------------------------------------------------------
+6.2  Critic Network
+--------------------------------------------------------------------------------
+
+Purpose: Assign an unbounded scalar score to an input image
+
+Input:  image of shape (batch_size, C, 32, 32)
+
+  Layer 1: Conv2d(C, 64, kernel=4, stride=2, padding=1)
+           Spatial: 32x32 -> 16x16
+           Followed by LeakyReLU(0.2)
+
+  Layer 2: Conv2d(64, 128, kernel=4, stride=2, padding=1)
+           Spatial: 16x16 -> 8x8
+           Followed by LeakyReLU(0.2)
+
+  Layer 3: Conv2d(128, 256, kernel=4, stride=2, padding=1)
+           Spatial: 8x8 -> 4x4
+           Followed by LeakyReLU(0.2)
+
+  Layer 4: Conv2d(256, 512, kernel=4, stride=2, padding=1)
+           Spatial: 4x4 -> 2x2
+           Followed by LeakyReLU(0.2)
+
+  Flatten: (batch_size, 512, 2, 2) -> (batch_size, 2048)
+
+  Layer 5: Linear(2048, 1)
+           Single unbounded scalar score per image
+
+Output: score of shape (batch_size, 1)
+
+NO Sigmoid, NO BatchNorm anywhere in the Critic (see Section 6.3).
+
+--------------------------------------------------------------------------------
+6.3  Key Architectural Rules
+--------------------------------------------------------------------------------
+
+  RULE 1 — NO Sigmoid in Critic
+    The critic outputs a raw real number, not a probability. This is required
+    for the Wasserstein distance interpretation. A sigmoid would clamp the
+    output to (0,1), destroying the unbounded score that WGAN-GP requires.
+
+  RULE 2 — NO BatchNorm in Critic
+    Batch normalisation creates dependencies between samples in the same
+    mini-batch. The gradient penalty must be computed sample-by-sample for
+    each interpolated point. Batch normalisation would corrupt this computation
+    and make the gradient penalty ineffective.
+
+  RULE 3 — BatchNorm in Generator (except output layer)
+    Batch normalisation is used in the generator to stabilise training and
+    improve the gradient flow through the transposed convolution stack.
+    It is NOT applied to the final layer, which uses Tanh instead.
+
+  RULE 4 — LeakyReLU in Critic, ReLU in Generator
+    Leaky ReLU (negative slope 0.2) is used in the critic to avoid dying
+    neurons and ensure consistent gradient signal flows backward. Standard
+    ReLU is used in the generator, consistent with established practice.
+
+  RULE 5 — Kaiming Initialisation
+    All Conv, ConvTranspose, and Linear layers use Kaiming Normal
+    initialisation, which is designed for networks with ReLU-family activations
+    and prevents vanishing/exploding gradients from the start of training.
+
+
+================================================================================
+7. TRAINING STRATEGY
+================================================================================
+
+--------------------------------------------------------------------------------
+7.1  Asymmetric Update Schedule
+--------------------------------------------------------------------------------
+
+The critic is updated N_CRITIC (= 3 in this project, 5 in the original paper)
+times for every single generator update.
+
+Reason:
+  The critic must be a good approximator of the Wasserstein distance BEFORE
+  the generator update is applied. If the critic is updated only once, it may
+  not have converged sufficiently, and the generator update step would use an
+  inaccurate gradient signal. The asymmetric schedule ensures that the critic
+  is always "ahead" of the generator during training.
+
+Within each critic update:
+  - Fresh fake images are generated from new random noise
+  - The critic's gradients are NOT propagated back into the generator
+    (achieved by calling .detach() on the fake images)
+  - The gradient penalty is computed on interpolated samples
+
+--------------------------------------------------------------------------------
+7.2  Optimiser Configuration
+--------------------------------------------------------------------------------
+
+Both the Generator and Critic use the Adam optimiser with the following settings:
+
+  Learning Rate : 1e-4
+  Beta1         : 0.0   (CRITICAL — disables the first moment / momentum term)
+  Beta2         : 0.9
+
+The choice of Beta1 = 0.0 is a deliberate departure from the standard Adam
+configuration (Beta1 = 0.9). In WGAN-GP training, momentum was found to cause
+the optimiser to overshoot critical parameter regions and destabilise the
+adversarial training dynamic. Setting Beta1 = 0 removes momentum entirely and
+uses only the adaptive learning rate from the second moment estimate.
+
+--------------------------------------------------------------------------------
+7.3  Data Preprocessing
+--------------------------------------------------------------------------------
+
+MNIST images are preprocessed by the following pipeline:
+
+  Step 1 — Resize
+    All images resized to IMAGE_SIZE x IMAGE_SIZE (32 x 32) using bilinear
+    interpolation. MNIST native resolution is 28x28, so this is a slight
+    upscale that fits the architecture's 4-step doubling scheme.
+
+  Step 2 — ToTensor
+    Converts PIL images (0-255 uint8) to float32 tensors in range [0.0, 1.0].
+
+  Step 3 — Normalise to [-1, 1]
+    Applies x' = (x - 0.5) / 0.5 per channel.
+    This maps [0, 1] -> [-1, 1], matching the Tanh output range of the
+    generator. This alignment is important: if the generator outputs values in
+    [-1, 1] but real images are in [0, 1], the critic would receive
+    inconsistently scaled inputs and the Wasserstein estimate would be biased.
+
+  The DataLoader uses:
+    shuffle=True    Randomises batch order each epoch
+    drop_last=True  Ensures every batch is exactly BATCH_SIZE (no partial batch)
+    num_workers=0   Avoids multiprocessing issues on Windows
+
+
+================================================================================
+8. HYPERPARAMETER SUMMARY
+================================================================================
+
+  +--------------------+-----------+------------------------------------------+
+  | Parameter          | Value     | Justification                            |
+  +--------------------+-----------+------------------------------------------+
+  | DATASET            | MNIST     | Simple, fast, clear visual results       |
+  | IMAGE_SIZE         | 32        | Sufficient for MNIST; 4x faster than 64  |
+  | CHANNELS           | 1         | Grayscale (MNIST)                        |
+  | NUM_EPOCHS         | 10        | Yields visible learning progress         |
+  | BATCH_SIZE         | 64        | Balance of gradient quality and speed    |
+  | LATENT_DIM         | 128       | Enough capacity for MNIST diversity      |
+  | LEARNING_RATE      | 1e-4      | From original WGAN-GP paper              |
+  | BETA1              | 0.0       | Removes momentum — stabilises adversarial|
+  |                    |           | training dynamics (paper recommendation) |
+  | BETA2              | 0.9       | Standard Adam second moment              |
+  | LAMBDA_GP          | 10        | Gradient penalty weight (paper default)  |
+  | N_CRITIC           | 3         | 3 is faster than 5; quality is similar   |
+  | SAVE_INTERVAL      | 1         | Visual progress every epoch              |
+  | CHECKPOINT_INTERVAL| 10        | Save weights at training end             |
+  +--------------------+-----------+------------------------------------------+
+
+
+================================================================================
+9. IMPLEMENTATION HIGHLIGHTS
+================================================================================
+
+--------------------------------------------------------------------------------
+9.1  Gradient Penalty Function
+--------------------------------------------------------------------------------
+
+The gradient penalty is the most technically demanding part of the implementation.
+The key requirements are:
+
+  a) x_hat must have requires_grad=True before being passed to the critic,
+     so PyTorch tracks the computation graph through it.
+
+  b) torch.autograd.grad must be called with create_graph=True so that the
+     gradient of the penalty w.r.t. the critic's parameters can itself be
+     computed during the critic's backward pass.
+
+  c) grad_outputs=torch.ones_like(critic_x_hat) is needed because the critic
+     output is a vector (one score per sample), not a scalar. This is equivalent
+     to computing the sum of scores and then taking the gradient.
+
+  Code (from train.py):
+
+    epsilon = torch.rand(batch_size, 1, 1, 1, device=device)
+    x_hat = (epsilon * real_imgs + (1 - epsilon) * fake_imgs).requires_grad_(True)
+    critic_x_hat = critic(x_hat)
+
+    gradients = torch.autograd.grad(
+        outputs=critic_x_hat,
+        inputs=x_hat,
+        grad_outputs=torch.ones_like(critic_x_hat),
+        create_graph=True,
+        retain_graph=True,
+        only_inputs=True
+    )[0]
+
+    gradients = gradients.view(batch_size, -1)
+    grad_norm = gradients.norm(2, dim=1)
+    gp = ((grad_norm - 1.0) ** 2).mean()
+
+--------------------------------------------------------------------------------
+9.2  Dynamic Critic FC Layer
+--------------------------------------------------------------------------------
+
+A notable engineering decision is to compute the Critic's fully connected input
+size dynamically rather than hardcoding it:
+
+  self.final_size = img_size // 16
+  self.fc = nn.Linear(512 * self.final_size * self.final_size, 1)
+
+For IMAGE_SIZE=32: final_size=2, so fc = Linear(2048, 1)
+For IMAGE_SIZE=64: final_size=4, so fc = Linear(8192, 1)
+
+This makes the model correctly portable across different image resolutions.
+Hardcoding 512*4*4 would have silently produced wrong shapes at IMAGE_SIZE=32.
+
+--------------------------------------------------------------------------------
+9.3  Image Saving and Monitoring
+--------------------------------------------------------------------------------
+
+A fixed_noise tensor of shape (64, 128) is sampled once at the start of training
+and kept constant throughout. Every SAVE_INTERVAL epochs, images are generated
+from this SAME fixed noise. This creates a direct visual comparison across epochs:
+the same 64 "random seeds" are rendered at every checkpoint, showing clearly how
+the generator's capability improves over time.
+
+The loss curves are interpretable in WGAN-GP unlike standard GANs:
+  - A decreasing (less negative) critic loss indicates the Wasserstein distance
+    between real and generated distributions is shrinking.
+  - A decreasing generator loss means the critic is assigning higher scores to
+    the generator's output over time.
+  - Both losses should trend smoothly downward, without the erratic oscillations
+    characteristic of standard GAN training.
+
+
+================================================================================
+10. HOW TO RUN THE PROJECT
+================================================================================
+
+STEP 1: Install dependencies
+-------------------------------
+Open a terminal in the wgan_gp_project/ directory and run:
+
+    pip install -r requirements.txt
+
+Required packages:
+    torch>=2.0.0
+    torchvision>=0.15.0
+    matplotlib>=3.7.0
+    numpy>=1.24.0
+    tqdm>=4.65.0
+
+STEP 2: (Optional) Configure the run
+---------------------------------------
+Open config.py to adjust settings:
+
+  - To use CIFAR-10 instead of MNIST:
+      DATASET   = "CIFAR10"
+      CHANNELS  = 3
+
+  - To train longer:
+      NUM_EPOCHS = 50
+
+  - To restore original paper settings:
+      N_CRITIC   = 5
+      IMAGE_SIZE = 64
+
+STEP 3: Train the model
+--------------------------
+    python train.py
+
+The MNIST dataset (~11 MB) will be downloaded automatically on first run.
+
+STEP 4: (After training) Generate new images
+-----------------------------------------------
+    python generate.py
+    python generate.py --num 128
+
+
+================================================================================
+11. EXPECTED OUTPUT
+================================================================================
+
+Console output during training:
+  ============================================================
+    WGAN-GP Training
+  ============================================================
+    Dataset     : MNIST
+    Device      : cpu
+    Image size  : 32x32  (1 channel(s))
+    Latent dim  : 128
+    Batch size  : 64
+    Epochs      : 10
+    LR          : 0.0001  (beta1=0.0, beta2=0.9)
+    lambda (GP) : 10
+    N critic    : 3
+  ============================================================
+
+  Epoch   1/10  |  Critic Loss: -12.3456  |  Gen Loss: -3.2100
+               ->  Saved image grid : outputs/epoch_001.png
+  Epoch   2/10  |  Critic Loss: -10.8712  |  Gen Loss: -4.1200
+  ...
+  Epoch  10/10  |  Critic Loss:  -5.2341  |  Gen Loss: -6.8900
+               ->  Saved image grid : outputs/epoch_010.png
+
+  Loss curves saved -> outputs/loss_curves.png
+  Final generator  -> checkpoints/generator_final.pt
+  Training complete!
+
+Files created in outputs/:
+  epoch_001.png     8x8 grid of generated images at epoch 1
+  epoch_002.png     8x8 grid of generated images at epoch 2
+  ...               (one per epoch since SAVE_INTERVAL=1)
+  epoch_010.png
+  loss_curves.png   Critic and Generator loss over all epochs
+
+Files created in checkpoints/:
+  checkpoint_epoch_010.pt   Full training state (can be resumed)
+  generator_final.pt        Generator weights only (for generate.py)
+
+Visual progression:
+  Epoch 1:  Blurry, noisy shapes (model has not yet learned)
+  Epoch 3:  Faint circular blobs begin to appear
+  Epoch 5:  Recognisable digit-like structures emerge
+  Epoch 10: Clear, diverse handwritten digit samples
+
+
+================================================================================
+12. COMPARISON: STANDARD GAN vs WGAN-GP
+================================================================================
+
+  +---------------------------+------------------+---------------------------+
+  | Property                  | Standard GAN     | WGAN-GP (this project)    |
+  +---------------------------+------------------+---------------------------+
+  | Divergence minimised      | Jensen-Shannon   | Wasserstein-1 (EMD)       |
+  | D/Critic output           | Prob. [0,1]      | Unbounded real score      |
+  | Output activation         | Sigmoid          | None (linear)             |
+  | Lipschitz enforcement     | None             | Gradient penalty          |
+  | BatchNorm in D/Critic     | Yes              | NO (critical requirement) |
+  | Loss function             | Binary cross-ent.| Wasserstein difference     |
+  | Loss interpretability     | Low              | High (tracks EMD)         |
+  | Gradient when P_r, P_g    | Zero (useless)   | Non-zero (always useful)  |
+  |   non-overlapping         |                  |                           |
+  | Mode collapse tendency    | High             | Low                       |
+  | Training stability        | Moderate         | High                      |
+  | Optimiser beta1           | 0.9              | 0.0 (no momentum)         |
+  | Critic updates per G step | 1                | 3-5                       |
+  | Label smoothing needed?   | Sometimes        | No                        |
+  +---------------------------+------------------+---------------------------+
+
+
+================================================================================
+13. OPTIMISATIONS APPLIED
+================================================================================
+
+The following changes were made compared to the original paper defaults to make
+the project run faster while preserving training quality:
+
+  1. IMAGE_SIZE reduced from 64 to 32
+     Rationale: Conv layer compute scales with spatial area. 32x32 = 1024 pixels
+     vs 64x64 = 4096 pixels. This gives approximately 4x speedup per forward
+     and backward pass. For MNIST (native resolution 28x28), 32x32 is already
+     above native resolution and loses no perceptual quality.
+
+  2. N_CRITIC reduced from 5 to 3
+     Rationale: The original paper recommends 5 critic updates per generator
+     update. In practice, 3 critic updates produce similar generation quality
+     while reducing training time by approximately 40% per epoch.
+
+  3. Combined speedup: approximately 5-7x faster per epoch compared to the
+     reference configuration (IMAGE_SIZE=64, N_CRITIC=5).
+
+  4. num_workers=0 in DataLoader
+     Rationale: Windows does not support forked multiprocessing. Setting
+     num_workers=0 avoids crashes while keeping the code portable.
+
+  5. matplotlib.use("Agg") backend
+     Rationale: Non-interactive backend works on all operating systems,
+     including headless servers, without requiring a display.
+
+  6. drop_last=True in DataLoader
+     Rationale: Ensures every batch is exactly BATCH_SIZE. Without this, the
+     final batch of each epoch may be smaller, causing shape mismatches in the
+     gradient penalty (which uses element-wise interpolation across the batch).
+
+
+================================================================================
+14. LIMITATIONS AND FUTURE WORK
+================================================================================
+
+  CURRENT LIMITATIONS
+
+  - Only supports MNIST and CIFAR-10. Extending to CelebA (as used in the
+    theoretical report) would require downloading and preprocessing a larger
+    dataset, and a larger IMAGE_SIZE (64 or 128).
+
+  - Training on CPU is slow. A GPU reduces training time by 10-50x depending
+    on the hardware.
+
+  - 10 epochs produces recognisable but not photorealistic results. High-
+    quality MNIST generation typically requires 30-50 epochs.
+
+  - No quantitative evaluation (FID, IS) is computed during training. These
+    metrics require a pretrained Inception network and 50,000 generated samples.
+
+  POTENTIAL EXTENSIONS
+
+  a) Add CelebA support
+     Change DATASET="CelebA", IMAGE_SIZE=64, CHANNELS=3 in config.py, and
+     add a CelebA data loader in train.py. The architecture requires no changes
+     since it is already parameterised by channels and image_size.
+
+  b) Implement FID evaluation
+     Use the torchmetrics or pytorch-fid package to compute Frechet Inception
+     Distance every N epochs. This gives a quantitative measure of generation
+     quality that correlates well with human perceptual evaluation.
+
+  c) Add mixed precision training
+     Use torch.cuda.amp.autocast() and GradScaler to halve GPU memory usage
+     and increase throughput on CUDA Tensor Core hardware. Note: the gradient
+     penalty computation requires care with autocast.
+
+  d) Add Conditional Generation (cWGAN-GP)
+     Inject class labels into both the generator and the critic to enable
+     controlled generation of specific digit classes. This would extend the
+     project to a conditional GAN variant.
+
+  e) Experiment with spectral normalisation
+     Spectral normalisation (Miyato et al., 2018) is an alternative to the
+     gradient penalty for enforcing the Lipschitz constraint and may produce
+     cleaner results on some datasets.
+
+  f) Latent space interpolation
+     Sample two latent vectors z1, z2, linearly interpolate between them using
+     SLERP (spherical linear interpolation), and render the sequence. A smooth
+     visual transition confirms the generator has learned a continuous latent
+     space, a key quality indicator for well-trained WGAN-GP models.
+
+
+================================================================================
+15. REFERENCES
+================================================================================
+
+  [1] Goodfellow, I., Pouget-Abadie, J., Mirza, M., Xu, B., Warde-Farley, D.,
+      Ozair, S., Courville, A., & Bengio, Y. (2014).
+      Generative Adversarial Nets.
+      Advances in Neural Information Processing Systems (NeurIPS 2014).
+
+  [2] Arjovsky, M., Chintala, S., & Bottou, L. (2017).
+      Wasserstein GAN.
+      arXiv preprint arXiv:1701.07875.
+
+  [3] Gulrajani, I., Ahmed, F., Arjovsky, M., Dumoulin, V., & Courville, A.
+      (2017).
+      Improved Training of Wasserstein GANs.
+      Advances in Neural Information Processing Systems (NeurIPS 2017).
+
+  [4] Liu, Z., Luo, P., Wang, X., & Tang, X. (2015).
+      Deep Learning Face Attributes in the Wild.
+      International Conference on Computer Vision (ICCV 2015).
+
+  [5] Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+      (2017).
+      GANs Trained by a Two Time-Scale Update Rule Converge to a Local Nash
+      Equilibrium. (Introduced the FID metric.)
+      Advances in Neural Information Processing Systems (NeurIPS 2017).
+
+  [6] Miyato, T., Kataoka, T., Koyama, M., & Yoshida, Y. (2018).
+      Spectral Normalization for Generative Adversarial Networks.
+      International Conference on Learning Representations (ICLR 2018).
+
+  [7] Radford, A., Metz, L., & Chintala, S. (2016).
+      Unsupervised Representation Learning with Deep Convolutional Generative
+      Adversarial Networks. (DCGAN — architecture used as basis for this project)
+      International Conference on Learning Representations (ICLR 2016).
+
+  [8] PyTorch Documentation.
+      torch.autograd.grad — https://pytorch.org/docs/stable/autograd.html
+      torchvision.datasets — https://pytorch.org/vision/stable/datasets.html
+
+================================================================================
+END OF REPORT
+================================================================================
